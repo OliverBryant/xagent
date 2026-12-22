@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import inspect
 import threading
+from contextlib import AbstractAsyncContextManager
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from .channel_runtime import ChannelTaskMode
 from .mcp_runtime import MCPActorAuthorizationPolicy
@@ -63,6 +64,27 @@ AgentServiceConfigurator = Callable[
 ]
 
 
+class LeasedAttemptScope(Protocol):
+    """Create a host scope bound to one concrete leased actor attempt.
+
+    The engine must call this only after the real task, run, and attempt are
+    bound, and must preserve cancellation classification across the scope.
+    """
+
+    def __call__(
+        self, task_id: int, run_id: str, attempt_id: str
+    ) -> AbstractAsyncContextManager[None]: ...
+
+
+class ActorResumeBuildScope(Protocol):
+    """Create a pre-lease build scope; it must not authorize execution."""
+
+    def __call__(self) -> AbstractAsyncContextManager[None]: ...
+
+
+StopPredicate = Callable[[], bool]
+
+
 @dataclass(frozen=True)
 class ActorResumeGrant:
     """What the host lets one actor resume run with.
@@ -85,12 +107,19 @@ class ActorResumeGrant:
     policy: MCPActorAuthorizationPolicy
     prepare_task_setup: TaskSetupPreparer | None = None
     configure_agent: AgentServiceConfigurator | None = None
+    leased_attempt_scope: LeasedAttemptScope | None = None
+    build_scope: ActorResumeBuildScope | None = None
+    stop_predicate: StopPredicate | None = None
 
     def __post_init__(self) -> None:
         for name in ("prepare_task_setup", "configure_agent"):
             hook = getattr(self, name)
             if hook is not None and not _is_async_callable(hook):
                 raise TypeError(f"{name} must be an async callable")
+        for name in ("leased_attempt_scope", "build_scope", "stop_predicate"):
+            hook = getattr(self, name)
+            if hook is not None and not callable(hook):
+                raise TypeError(f"{name} must be callable")
 
 
 def _is_async_callable(hook: object) -> bool:

@@ -30,9 +30,11 @@ names must keep it importable from this module.
 """
 
 import asyncio
+from contextlib import AbstractAsyncContextManager
 import enum
 import hashlib
 import json
+import sys
 import logging
 import os
 import re
@@ -152,7 +154,7 @@ from .turn_settlement import (
 )
 
 if TYPE_CHECKING:
-    from .task_actor_resume import AgentServiceConfigurator
+    from .task_actor_resume import AgentServiceConfigurator, LeasedAttemptScope
     from .task_setup_snapshot import TaskSetupSnapshot
 
 from ...core.file_storage.keys import (
@@ -4197,6 +4199,8 @@ async def execute_resume_background(
     # actual run after the identity bind (which may rebuild the agent's tools),
     # so what it adds is what the run executes with.
     actor_resume_configurator: "AgentServiceConfigurator | None" = None,
+    actor_resume_attempt_scope: "LeasedAttemptScope | None" = None,
+    actor_resume_stop_predicate: Callable[[], bool] | None = None,
     # Given, a claim refused for a changed run writes nothing and appends
     # ``True``: the delivery row stays PENDING for the caller to settle.
     run_mismatch_out: list[bool] | None = None,
@@ -4233,6 +4237,10 @@ async def execute_resume_background(
     lease: TaskLease | None = preacquired_lease
     lease_was_preacquired = preacquired_lease is not None
     lease_released = False
+    actor_resume_scope: AbstractAsyncContextManager[None] | None = None
+    actor_resume_scope_entered = False
+    resume_explicit_cancel: bool | None = None
+    actor_resume_scope_exit_info: tuple[Any, Any, Any] | None = None
     restore_reported_to_caller = False
     settlement_error: str | None = None
     settlement_interruption: InterruptionReason | None = None
@@ -4713,6 +4721,20 @@ async def execute_resume_background(
             actor_turn_id = history_turn_id or await run_db_io_cancellation_safe(
                 lambda: _load_actor_resume_turn_id(task_id)
             )
+            if actor_resume_attempt_scope is not None:
+                assert lease.run_id is not None
+                actor_resume_scope = actor_resume_attempt_scope(
+                    task_id, lease.run_id, lease.attempt_id
+                )
+                try:
+                    await actor_resume_scope.__aenter__()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as scope_error:
+                    raise ActorResumeSetupFailed(
+                        f"Actor resume scope setup failed for task {task_id}"
+                    ) from scope_error
+                actor_resume_scope_entered = True
             _bind_actor_resume_execution_identity(
                 agent_service,
                 task_id=task_id,
@@ -5274,11 +5296,13 @@ async def execute_resume_background(
         )
         return
     except asyncio.CancelledError:
+        actor_resume_scope_exit_info = sys.exc_info()
+        resume_explicit_cancel = background_task_manager.cancel_was_requested(
+            resume_owner_task
+        ) or (actor_resume_stop_predicate is not None and actor_resume_stop_predicate())
         settlement_error = _resume_cancel_settlement_error(
             trusted_task_source,
-            explicit_cancel=background_task_manager.cancel_was_requested(
-                resume_owner_task
-            ),
+            explicit_cancel=resume_explicit_cancel,
         )
         logger.info(f"V2 resume background task {task_id} cancelled")
         await record_accepted_delivery()
@@ -5648,8 +5672,12 @@ async def execute_resume_background(
                     and not defer_db_cleanup_to_ttl_recovery
                 ):
                     try:
-                        explicit_cancel = background_task_manager.cancel_was_requested(
-                            resume_owner_task
+                        explicit_cancel = (
+                            resume_explicit_cancel
+                            if resume_explicit_cancel is not None
+                            else background_task_manager.cancel_was_requested(
+                                resume_owner_task
+                            )
                         )
                         pause_for_input = (
                             delivery_outcome_unknown or pause_rejected_lease
@@ -5843,6 +5871,17 @@ async def execute_resume_background(
                         exc_info=True,
                     )
 
+        if actor_resume_scope is not None and actor_resume_scope_entered:
+            try:
+                await actor_resume_scope.__aexit__(
+                    *(actor_resume_scope_exit_info or sys.exc_info())
+                )
+            except BaseException:
+                logger.warning(
+                    "actor resume scope cleanup failed for task %s",
+                    task_id,
+                    exc_info=True,
+                )
         cleanup_task = asyncio.create_task(finalize_resume_resources())
         await drain_async_task_cancellation_safe(cleanup_task)
 

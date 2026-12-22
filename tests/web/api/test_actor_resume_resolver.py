@@ -1176,6 +1176,49 @@ def test_a_synchronous_hook_is_not_accepted_in_a_grant() -> None:
         _grant(prepare_task_setup=sync_hook)
 
 
+def test_leased_attempt_scope_is_optional_and_trailing() -> None:
+    assert _grant().leased_attempt_scope is None
+
+    prepare = AsyncMock()
+    configure = AsyncMock()
+    grant = ActorResumeGrant(_policy(), prepare, configure)
+    assert grant.prepare_task_setup is prepare
+    assert grant.configure_agent is configure
+    assert grant.leased_attempt_scope is None
+
+
+@pytest.mark.asyncio
+async def test_leased_attempt_scope_receives_concrete_attempt_and_releases_on_cancel() -> (
+    None
+):
+    events: list[object] = []
+
+    class Scope:
+        async def __aenter__(self) -> None:
+            events.append("enter")
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+            events.append(("exit", exc_type))
+            return False
+
+    def scope_factory(task_id: int, run_id: str, attempt_id: str) -> Scope:
+        events.append((task_id, run_id, attempt_id))
+        return Scope()
+
+    grant = _grant(leased_attempt_scope=scope_factory)
+    async with grant.leased_attempt_scope(TASK_ID, "run-1", "attempt-1"):
+        pass
+    assert events == [(TASK_ID, "run-1", "attempt-1"), "enter", ("exit", None)]
+
+    events.clear()
+    with pytest.raises(asyncio.CancelledError):
+        async with grant.leased_attempt_scope(TASK_ID, "run-1", "attempt-1"):
+            raise asyncio.CancelledError
+    assert events[1] == "enter"
+    assert events[2][0] == "exit"
+    assert events[2][1] is asyncio.CancelledError
+
+
 @pytest.mark.asyncio
 async def test_a_bare_policy_is_not_a_grant() -> None:
     register_actor_resume_resolver(lambda request: _policy())

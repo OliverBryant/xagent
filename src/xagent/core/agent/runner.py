@@ -77,6 +77,7 @@ from .checkpoint import (
 )
 from .context import ContextManager, ExecutionContext
 from .context.execution import (
+    apply_restored_prompt_transform,
     ACCEPTED_TURN_IDS_METADATA_KEY,
     COMPACT_THRESHOLD_SOURCE_DEFAULT,
     MODEL_CONTEXT_WATERMARK_METADATA_KEY,
@@ -511,6 +512,9 @@ class AgentRunner:
                     context, getattr(self.agent, "llm", None)
                 )
                 self._merge_context_metadata(context, metadata, restored=True)
+                context.system_prompt = apply_restored_prompt_transform(
+                    context.system_prompt
+                )
                 self.context_manager.set_context(context)
                 execution_id = context.execution_id
                 workspace = None

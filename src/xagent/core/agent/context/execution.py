@@ -8,12 +8,13 @@ import re
 import time
 from collections import Counter
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
-from typing import Any, Literal, cast
+from typing import Any, Callable, Literal, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -97,6 +98,27 @@ from .skill_tool import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+PromptTransform = Callable[[str | None], str | None]
+_restored_prompt_transform: ContextVar[PromptTransform | None] = ContextVar(
+    "xagent_restored_prompt_transform", default=None
+)
+
+
+@contextmanager
+def restored_prompt_transform(transform: PromptTransform):
+    """Apply a host-owned prompt update to the current restored run only."""
+    token = _restored_prompt_transform.set(transform)
+    try:
+        yield
+    finally:
+        _restored_prompt_transform.reset(token)
+
+
+def apply_restored_prompt_transform(prompt: str | None) -> str | None:
+    transform = _restored_prompt_transform.get()
+    return transform(prompt) if transform is not None else prompt
 
 
 def snapshot_container(value: Any) -> Any:

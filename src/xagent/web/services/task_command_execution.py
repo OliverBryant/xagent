@@ -1,6 +1,7 @@
 """Consume task control commands without importing API routes or connections."""
 
 import asyncio
+from contextlib import nullcontext
 import enum
 import logging
 import time
@@ -4506,16 +4507,20 @@ async def resume_task(
                 "task_mode": ChannelTaskMode.ACTOR_RESUME,
             }
 
+        build_scope = (
+            actor_resume_grant.build_scope if actor_resume_grant is not None else None
+        )
         try:
-            agent_service = await get_agent_manager().get_agent_for_task(
-                task_id,
-                None,
-                user=task_setup_snapshot.runtime_user,
-                task_setup_snapshot=task_setup_snapshot,
-                task_owner_user_id=task_owner_user_id,
-                resolved_execution_scope=resolved_execution_scope,
-                **actor_resume_kwargs,
-            )
+            async with build_scope() if build_scope is not None else nullcontext():
+                agent_service = await get_agent_manager().get_agent_for_task(
+                    task_id,
+                    None,
+                    user=task_setup_snapshot.runtime_user,
+                    task_setup_snapshot=task_setup_snapshot,
+                    task_owner_user_id=task_owner_user_id,
+                    resolved_execution_scope=resolved_execution_scope,
+                    **actor_resume_kwargs,
+                )
         except (
             MCPBuiltinOAuthActorPolicyRequiredError,
             MCPBuiltinOAuthActorPolicyMismatchError,
@@ -4682,6 +4687,16 @@ async def resume_task(
                                 ],
                                 "actor_resume_configurator": (
                                     actor_resume_grant.configure_agent
+                                    if actor_resume_grant is not None
+                                    else None
+                                ),
+                                "actor_resume_attempt_scope": (
+                                    actor_resume_grant.leased_attempt_scope
+                                    if actor_resume_grant is not None
+                                    else None
+                                ),
+                                "actor_resume_stop_predicate": (
+                                    actor_resume_grant.stop_predicate
                                     if actor_resume_grant is not None
                                     else None
                                 ),
